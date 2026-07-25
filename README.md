@@ -1,5 +1,7 @@
 # Sound Level Fix
 
+[RUS README](https://github.com/jarkevithwlad/sound_level_fix_windows/blob/main/README_RU.md)
+
 A small utility for Windows 11 x64 that changes the standard 2-point volume step
 of hardware volume keys to approximately 1 point.
 
