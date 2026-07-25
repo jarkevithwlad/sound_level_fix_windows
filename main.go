@@ -4,7 +4,6 @@ package main
 
 import (
 	"errors"
-	"flag"
 	"fmt"
 	"log"
 	"math"
@@ -20,13 +19,52 @@ const (
 	whKeyboardLL = 13
 
 	wmKeyDown    = 0x0100
+	wmKeyUp      = 0x0101
 	wmSysKeyDown = 0x0104
+	wmSysKeyUp   = 0x0105
+	wmPaint      = 0x000F
+	wmTimer      = 0x0113
 	wmQuit       = 0x0012
+	wmAppVolume  = 0x8001
 
 	vkVolumeUp   = 0xAF
 	vkVolumeDown = 0xAE
+	vkControl    = 0x11
 
 	llkhfInjected = 0x00000010
+
+	wsPopup = 0x80000000
+
+	wsExTopmost     = 0x00000008
+	wsExTransparent = 0x00000020
+	wsExToolWindow  = 0x00000080
+	wsExLayered     = 0x00080000
+	wsExNoActivate  = 0x08000000
+
+	lwaColorKey = 0x00000001
+
+	swHide           = 0
+	swShowNoActivate = 4
+
+	swpNoSize     = 0x0001
+	swpNoMove     = 0x0002
+	swpNoActivate = 0x0010
+
+	dtCenter     = 0x00000001
+	dtVCenter    = 0x00000004
+	dtSingleLine = 0x00000020
+	dtNoPrefix   = 0x00000800
+
+	transparentBackground = 1
+	blackBrush            = 4
+	defaultCharset        = 1
+	antialiasedQuality    = 4
+	fontWeightNormal      = 400
+
+	overlayWidth   = 160
+	overlayHeight  = 80
+	overlayFontPx  = 40
+	overlayTimerID = 1
 
 	clsctxAll = 0x17
 
@@ -34,6 +72,8 @@ const (
 	eMultimedia = 1
 
 	errorAlreadyExists = 183
+
+	fineVolumeStepPercent = 0.1
 )
 
 // buildMode is replaced with "release" by build.ps1 for the windowless build.
@@ -51,6 +91,24 @@ var (
 	procTranslateMessage    = user32.NewProc("TranslateMessage")
 	procDispatchMessageW    = user32.NewProc("DispatchMessageW")
 	procPostThreadMessageW  = user32.NewProc("PostThreadMessageW")
+	procPostMessageW        = user32.NewProc("PostMessageW")
+	procGetAsyncKeyState    = user32.NewProc("GetAsyncKeyState")
+	procRegisterClassExW    = user32.NewProc("RegisterClassExW")
+	procCreateWindowExW     = user32.NewProc("CreateWindowExW")
+	procDestroyWindow       = user32.NewProc("DestroyWindow")
+	procDefWindowProcW      = user32.NewProc("DefWindowProcW")
+	procShowWindow          = user32.NewProc("ShowWindow")
+	procSetWindowPos        = user32.NewProc("SetWindowPos")
+	procSetLayeredWindow    = user32.NewProc("SetLayeredWindowAttributes")
+	procInvalidateRect      = user32.NewProc("InvalidateRect")
+	procUpdateWindow        = user32.NewProc("UpdateWindow")
+	procBeginPaint          = user32.NewProc("BeginPaint")
+	procEndPaint            = user32.NewProc("EndPaint")
+	procGetClientRect       = user32.NewProc("GetClientRect")
+	procSetTimer            = user32.NewProc("SetTimer")
+	procKillTimer           = user32.NewProc("KillTimer")
+	procGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
+	procSetProcessDPIAware  = user32.NewProc("SetProcessDPIAware")
 
 	procGetModuleHandleW   = kernel32.NewProc("GetModuleHandleW")
 	procGetCurrentThreadID = kernel32.NewProc("GetCurrentThreadId")
@@ -60,6 +118,15 @@ var (
 	procCoInitializeEx   = ole32.NewProc("CoInitializeEx")
 	procCoUninitialize   = ole32.NewProc("CoUninitialize")
 	procCoCreateInstance = ole32.NewProc("CoCreateInstance")
+
+	gdi32              = syscall.NewLazyDLL("gdi32.dll")
+	procGetStockObject = gdi32.NewProc("GetStockObject")
+	procCreateFontW    = gdi32.NewProc("CreateFontW")
+	procDeleteObject   = gdi32.NewProc("DeleteObject")
+	procSelectObject   = gdi32.NewProc("SelectObject")
+	procSetBkMode      = gdi32.NewProc("SetBkMode")
+	procSetTextColor   = gdi32.NewProc("SetTextColor")
+	procDrawTextW      = user32.NewProc("DrawTextW")
 )
 
 var (
@@ -101,6 +168,37 @@ type point struct {
 	y int32
 }
 
+type rect struct {
+	left   int32
+	top    int32
+	right  int32
+	bottom int32
+}
+
+type paintStruct struct {
+	hdc       uintptr
+	erase     int32
+	paint     rect
+	restore   int32
+	incUpdate int32
+	reserved  [32]byte
+}
+
+type windowClassEx struct {
+	size            uint32
+	style           uint32
+	windowProc      uintptr
+	classExtra      int32
+	windowExtra     int32
+	instance        uintptr
+	icon            uintptr
+	cursor          uintptr
+	backgroundBrush uintptr
+	menuName        *uint16
+	className       *uint16
+	iconSmall       uintptr
+}
+
 type message struct {
 	hwnd     uintptr
 	message  uint32
@@ -131,26 +229,33 @@ const (
 	volumeUp   direction = 1
 )
 
+type volumeKeyEvent struct {
+	dir  direction
+	fine bool
+}
+
+type muteAction int
+
+const (
+	leaveMuteUnchanged muteAction = iota
+	enableMute
+	disableMute
+)
+
 var (
-	keyEvents      chan direction
-	stopWorker     chan struct{}
-	correctionStep float32
-	diagnosticLog  *log.Logger
+	keyEvents     chan volumeKeyEvent
+	stopWorker    chan struct{}
+	diagnosticLog *log.Logger
+
+	overlayWindow   uintptr
+	overlayFont     uintptr
+	overlayText     string
+	overlayHideTime time.Time
+
+	overlayWindowProcCallback = syscall.NewCallback(overlayWindowProc)
 )
 
 func main() {
-	pollInterval := flag.Duration("poll", 10*time.Millisecond, "Core Audio polling interval (for example 10ms)")
-	step := flag.Float64("step", 1, "opposite correction in percentage points")
-	flag.Parse()
-
-	if *pollInterval < 2*time.Millisecond || *pollInterval > 100*time.Millisecond {
-		exitWithError("-poll must be between 2ms and 100ms")
-	}
-	if *step <= 0 || *step > 10 {
-		exitWithError("-step must be greater than 0 and no greater than 10")
-	}
-
-	correctionStep = float32(*step / 100)
 	diagnosticLog = log.New(os.Stdout, "", log.Ltime|log.Lmicroseconds)
 
 	mutex, alreadyRunning, err := acquireSingleInstance()
@@ -163,19 +268,19 @@ func main() {
 	}
 	defer procCloseHandle.Call(mutex)
 
-	keyEvents = make(chan direction, 256)
+	keyEvents = make(chan volumeKeyEvent, 256)
 	stopWorker = make(chan struct{})
 
 	workerReady := make(chan error, 1)
 	workerDone := make(chan struct{})
-	go volumeWorker(workerReady, workerDone, *pollInterval)
+	go volumeWorker(workerReady, workerDone)
 	if err := <-workerReady; err != nil {
 		exitWithError("Core Audio initialization failed: %v", err)
 	}
 
 	debugf("Sound Level Fix запущен в диагностическом режиме.")
-	debugf("Volume Up: Windows +2, коррекция -%.1f; Volume Down: Windows -2, коррекция +%.1f.", *step, *step)
-	debugf("Контроль Core Audio каждые %s; клавиши от драйверов также учитываются.", *pollInterval)
+	debugf("Volume Up/Down: целые проценты; Ctrl+Volume Up/Down: шаг 0.1%%.")
+	debugf("При переходе на 0%% включается Mute; при увеличении из 0%% Mute снимается.")
 	debugf("Для остановки нажмите Ctrl+C.")
 
 	runtime.LockOSThread()
@@ -188,6 +293,18 @@ func main() {
 		<-workerDone
 		exitWithError("GetModuleHandleW failed: %v", moduleErr)
 	}
+
+	procSetProcessDPIAware.Call()
+	overlayWindow, overlayFont, err = createOverlay(module)
+	if err != nil {
+		close(stopWorker)
+		<-workerDone
+		exitWithError("volume overlay initialization failed: %v", err)
+	}
+	defer func() {
+		procDestroyWindow.Call(overlayWindow)
+		procDeleteObject.Call(overlayFont)
+	}()
 
 	callback := syscall.NewCallback(keyboardProc)
 	hook, _, hookErr := procSetWindowsHookExW.Call(
@@ -224,7 +341,7 @@ func main() {
 }
 
 func keyboardProc(code int32, wParam uintptr, lParam *keyboardHookData) uintptr {
-	if code >= 0 && (wParam == wmKeyDown || wParam == wmSysKeyDown) {
+	if code >= 0 {
 		var dir direction
 		switch lParam.vkCode {
 		case vkVolumeUp:
@@ -234,20 +351,28 @@ func keyboardProc(code int32, wParam uintptr, lParam *keyboardHookData) uintptr 
 		}
 
 		if dir != 0 {
-			source := "аппаратное событие"
-			if lParam.flags&llkhfInjected != 0 {
-				source = "событие драйвера (LLKHF_INJECTED)"
+			if wParam == wmKeyDown || wParam == wmSysKeyDown {
+				fine := isControlPressed()
+				source := "аппаратное событие"
+				if lParam.flags&llkhfInjected != 0 {
+					source = "инъецированное событие (LLKHF_INJECTED)"
+				}
+				if dir == volumeUp {
+					debugf("Перехвачена Volume Up: %s; Ctrl=%t; системная обработка заблокирована.", source, fine)
+				} else {
+					debugf("Перехвачена Volume Down: %s; Ctrl=%t; системная обработка заблокирована.", source, fine)
+				}
+				select {
+				case keyEvents <- volumeKeyEvent{dir: dir, fine: fine}:
+				case <-stopWorker:
+				default:
+					debugf("Очередь событий клавиатуры заполнена; нажатие заблокировано без изменения громкости.")
+				}
 			}
-			if dir == volumeUp {
-				debugf("Обнаружена Volume Up: %s.", source)
-			} else {
-				debugf("Обнаружена Volume Down: %s.", source)
-			}
-			select {
-			case keyEvents <- dir:
-			case <-stopWorker:
-			default:
-				debugf("Очередь событий клавиатуры заполнена; событие пропущено.")
+
+			if wParam == wmKeyDown || wParam == wmKeyUp ||
+				wParam == wmSysKeyDown || wParam == wmSysKeyUp {
+				return 1
 			}
 		}
 	}
@@ -256,7 +381,174 @@ func keyboardProc(code int32, wParam uintptr, lParam *keyboardHookData) uintptr 
 	return result
 }
 
-func volumeWorker(ready chan<- error, done chan<- struct{}, pollInterval time.Duration) {
+func isControlPressed() bool {
+	state, _, _ := procGetAsyncKeyState.Call(vkControl)
+	return state&0x8000 != 0
+}
+
+func createOverlay(instance uintptr) (uintptr, uintptr, error) {
+	className, err := syscall.UTF16PtrFromString("SoundLevelFixVolumeOverlay")
+	if err != nil {
+		return 0, 0, err
+	}
+	windowName, err := syscall.UTF16PtrFromString("")
+	if err != nil {
+		return 0, 0, err
+	}
+	faceName, err := syscall.UTF16PtrFromString("Segoe UI")
+	if err != nil {
+		return 0, 0, err
+	}
+
+	backgroundBrush, _, _ := procGetStockObject.Call(blackBrush)
+	class := windowClassEx{
+		size:            uint32(unsafe.Sizeof(windowClassEx{})),
+		windowProc:      overlayWindowProcCallback,
+		instance:        instance,
+		backgroundBrush: backgroundBrush,
+		className:       className,
+	}
+	atom, _, registerErr := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&class)))
+	if atom == 0 {
+		return 0, 0, fmt.Errorf("RegisterClassExW: %v", registerErr)
+	}
+
+	screenWidth, _, _ := procGetSystemMetrics.Call(0)
+	screenHeight, _, _ := procGetSystemMetrics.Call(1)
+	x := (int32(screenWidth) - overlayWidth) / 2
+	y := int32(float64(screenHeight)*0.9) - overlayHeight/2
+
+	exStyle := uintptr(wsExTopmost | wsExTransparent | wsExToolWindow | wsExLayered | wsExNoActivate)
+	window, _, createErr := procCreateWindowExW.Call(
+		exStyle,
+		uintptr(unsafe.Pointer(className)),
+		uintptr(unsafe.Pointer(windowName)),
+		wsPopup,
+		uintptr(x),
+		uintptr(y),
+		overlayWidth,
+		overlayHeight,
+		0,
+		0,
+		instance,
+		0,
+	)
+	if window == 0 {
+		return 0, 0, fmt.Errorf("CreateWindowExW: %v", createErr)
+	}
+
+	layered, _, layeredErr := procSetLayeredWindow.Call(window, 0, 0, lwaColorKey)
+	if layered == 0 {
+		procDestroyWindow.Call(window)
+		return 0, 0, fmt.Errorf("SetLayeredWindowAttributes: %v", layeredErr)
+	}
+
+	fontHeight := int32(-overlayFontPx)
+	font, _, fontErr := procCreateFontW.Call(
+		uintptr(fontHeight),
+		0,
+		0,
+		0,
+		fontWeightNormal,
+		0,
+		0,
+		0,
+		defaultCharset,
+		0,
+		0,
+		antialiasedQuality,
+		0,
+		uintptr(unsafe.Pointer(faceName)),
+	)
+	if font == 0 {
+		procDestroyWindow.Call(window)
+		return 0, 0, fmt.Errorf("CreateFontW: %v", fontErr)
+	}
+	return window, font, nil
+}
+
+func postVolumeOverlay(volume float32) {
+	tenthsPercent := int(math.Round(float64(volume) * 1000))
+	result, _, err := procPostMessageW.Call(overlayWindow, wmAppVolume, uintptr(tenthsPercent), 0)
+	if result == 0 {
+		debugf("Не удалось обновить индикатор громкости: %v", err)
+	}
+}
+
+func overlayWindowProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+	switch msg {
+	case wmAppVolume:
+		overlayText = formatVolumeTenths(int(wParam))
+		overlayHideTime = time.Now().Add(time.Second)
+		procInvalidateRect.Call(hwnd, 0, 1)
+		procSetWindowPos.Call(
+			hwnd,
+			^uintptr(0),
+			0,
+			0,
+			0,
+			0,
+			swpNoSize|swpNoMove|swpNoActivate,
+		)
+		procShowWindow.Call(hwnd, swShowNoActivate)
+		procUpdateWindow.Call(hwnd)
+		procSetTimer.Call(hwnd, overlayTimerID, 1000, 0)
+		return 0
+
+	case wmTimer:
+		if wParam != overlayTimerID {
+			break
+		}
+		remaining := time.Until(overlayHideTime)
+		if remaining > 0 {
+			milliseconds := remaining.Milliseconds()
+			if milliseconds < 1 {
+				milliseconds = 1
+			}
+			procSetTimer.Call(hwnd, overlayTimerID, uintptr(milliseconds), 0)
+			return 0
+		}
+		procKillTimer.Call(hwnd, overlayTimerID)
+		procShowWindow.Call(hwnd, swHide)
+		return 0
+
+	case wmPaint:
+		var paint paintStruct
+		hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&paint)))
+		if hdc != 0 {
+			var client rect
+			procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&client)))
+			oldFont, _, _ := procSelectObject.Call(hdc, overlayFont)
+			procSetBkMode.Call(hdc, transparentBackground)
+			procSetTextColor.Call(hdc, 0x00FFFFFF)
+			text, _ := syscall.UTF16FromString(overlayText)
+			procDrawTextW.Call(
+				hdc,
+				uintptr(unsafe.Pointer(&text[0])),
+				uintptr(len(text)-1),
+				uintptr(unsafe.Pointer(&client)),
+				dtCenter|dtVCenter|dtSingleLine|dtNoPrefix,
+			)
+			if oldFont != 0 {
+				procSelectObject.Call(hdc, oldFont)
+			}
+		}
+		procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&paint)))
+		return 0
+	}
+
+	result, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
+	return result
+}
+
+func formatVolumeTenths(value int) string {
+	if value%10 == 0 {
+		return fmt.Sprintf("%d", value/10)
+	}
+	return fmt.Sprintf("%d.%d", value/10, value%10)
+}
+
+func volumeWorker(ready chan<- error, done chan<- struct{}) {
 	defer close(done)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -284,112 +576,58 @@ func volumeWorker(ready chan<- error, done chan<- struct{}, pollInterval time.Du
 		ready <- err
 		return
 	}
-	lastMuted, err := endpoint.getMute()
-	if err != nil {
-		ready <- err
-		return
-	}
 	ready <- nil
-	debugf("Core Audio активен; начальная громкость %.1f%%, Mute=%t.", lastVolume*100, lastMuted)
+	debugf("Core Audio активен; начальная громкость %.1f%%.", lastVolume*100)
 
-	pollTicker := time.NewTicker(pollInterval)
-	defer pollTicker.Stop()
 	refreshTicker := time.NewTicker(2 * time.Second)
 	defer refreshTicker.Stop()
 
-	var pendingDirection direction
-	var pendingUntil time.Time
 	for {
 		select {
-		case dir := <-keyEvents:
-			pendingDirection = dir
-			pendingUntil = time.Now().Add(350 * time.Millisecond)
-
-		case <-pollTicker.C:
+		case event := <-keyEvents:
 			current, err := endpoint.getMasterVolumeScalar()
 			if err != nil {
-				debugf("Ошибка чтения Core Audio: %v", err)
+				debugf("Не удалось прочитать текущую громкость: %v", err)
 				continue
 			}
 			currentMuted, err := endpoint.getMute()
 			if err != nil {
-				debugf("Ошибка чтения состояния Mute: %v", err)
+				debugf("Не удалось прочитать состояние Mute: %v", err)
 				continue
 			}
-
-			delta := current - lastVolume
-			if abs32(delta) < 0.0005 {
-				if currentMuted != lastMuted {
-					debugf("Пользовательское состояние Mute изменено: %t -> %t; без коррекции.",
-						lastMuted, currentMuted)
-					lastMuted = currentMuted
+			target := targetVolume(current, event.dir, event.fine)
+			if abs32(target-current) >= 0.0005 {
+				if err := endpoint.setMasterVolumeScalar(target); err != nil {
+					debugf("Не удалось изменить громкость: %v", err)
+					continue
 				}
-				continue
 			}
-
-			dir := volumeUp
-			if delta < 0 {
-				dir = volumeDown
-			}
-			absoluteDelta := abs32(delta)
-			matchedKeyboardEvent := dir == pendingDirection &&
-				time.Now().Before(pendingUntil) &&
-				absoluteDelta <= 0.04
-			matchedWindowsStep := absoluteDelta >= 0.014 &&
-				absoluteDelta <= 0.026
-
-			if matchedKeyboardEvent || matchedWindowsStep {
-				target := clampVolume(lastVolume + float32(dir)*correctionStep)
-				clearAutoMute := shouldClearAutoMute(
-					dir,
-					lastVolume,
-					current,
-					target,
-					lastMuted,
-					currentMuted,
-				)
-				detection := "событие клавиатуры"
-				if !matchedKeyboardEvent {
-					detection = "резервное обнаружение изменения Core Audio"
-				}
-
-				if abs32(target-current) >= 0.0005 {
-					if err := endpoint.setMasterVolumeScalar(target); err != nil {
-						debugf("Ошибка коррекции громкости: %v", err)
-						lastVolume = current
-						continue
-					}
-				}
-				if clearAutoMute {
-					if err := endpoint.setMute(false); err != nil {
-						debugf("Громкость скорректирована, но не удалось снять автоматический Mute: %v", err)
-						lastVolume = target
-						lastMuted = currentMuted
-						continue
-					}
-					currentMuted = false
-					debugf("Автоматический Mute Windows снят; пользовательская кнопка Mute не затронута.")
-				}
-
-				if dir == volumeUp {
-					debugf("Volume Up (%s): Windows %.1f%% -> %.1f%%, итог %.1f%%.",
-						detection, lastVolume*100, current*100, target*100)
+			action := requiredMuteAction(current, target, currentMuted, event.dir)
+			switch action {
+			case enableMute:
+				if err := endpoint.setMute(true); err != nil {
+					debugf("Громкость установлена на 0%%, но не удалось включить Mute: %v", err)
 				} else {
-					debugf("Volume Down (%s): Windows %.1f%% -> %.1f%%, итог %.1f%%.",
-						detection, lastVolume*100, current*100, target*100)
+					currentMuted = true
 				}
-				lastVolume = target
-				lastMuted = currentMuted
-				pendingDirection = 0
-				continue
+			case disableMute:
+				if err := endpoint.setMute(false); err != nil {
+					debugf("Громкость увеличена из 0%%, но не удалось снять Mute: %v", err)
+				} else {
+					currentMuted = false
+				}
 			}
-
-			debugf("Изменение громкости %.1f%% -> %.1f%% не похоже на шаг клавиши; без коррекции.",
-				lastVolume*100, current*100)
-			lastVolume = current
-			lastMuted = currentMuted
-			if time.Now().After(pendingUntil) {
-				pendingDirection = 0
+			displayVolume := target
+			if actualVolume, readErr := endpoint.getMasterVolumeScalar(); readErr != nil {
+				debugf("Не удалось повторно прочитать громкость для индикатора: %v", readErr)
+			} else {
+				displayVolume = actualVolume
+			}
+			postVolumeOverlay(displayVolume)
+			if event.dir == volumeUp {
+				debugf("Volume Up: %.2f%% -> %.2f%%; Ctrl=%t; Mute=%t.", current*100, displayVolume*100, event.fine, currentMuted)
+			} else {
+				debugf("Volume Down: %.2f%% -> %.2f%%; Ctrl=%t; Mute=%t.", current*100, displayVolume*100, event.fine, currentMuted)
 			}
 
 		case <-refreshTicker.C:
@@ -398,23 +636,8 @@ func volumeWorker(ready chan<- error, done chan<- struct{}, pollInterval time.Du
 				debugf("Не удалось обновить устройство Core Audio: %v", openErr)
 				continue
 			}
-			freshVolume, readErr := freshEndpoint.getMasterVolumeScalar()
-			if readErr != nil {
-				freshEndpoint.release()
-				debugf("Не удалось прочитать обновлённое устройство Core Audio: %v", readErr)
-				continue
-			}
-			freshMuted, muteErr := freshEndpoint.getMute()
-			if muteErr != nil {
-				freshEndpoint.release()
-				debugf("Не удалось прочитать Mute обновлённого устройства Core Audio: %v", muteErr)
-				continue
-			}
 			endpoint.release()
 			endpoint = freshEndpoint
-			lastVolume = freshVolume
-			lastMuted = freshMuted
-			pendingDirection = 0
 
 		case <-stopWorker:
 			return
@@ -543,20 +766,27 @@ func clampVolume(value float32) float32 {
 	}
 }
 
-func shouldClearAutoMute(
-	dir direction,
-	beforeVolume float32,
-	windowsVolume float32,
-	targetVolume float32,
-	beforeMuted bool,
-	windowsMuted bool,
-) bool {
-	return dir == volumeDown &&
-		!beforeMuted &&
-		windowsMuted &&
-		beforeVolume > 0.0005 &&
-		windowsVolume < 0.0005 &&
-		targetVolume > 0.0005
+func targetVolume(current float32, dir direction, fine bool) float32 {
+	currentPercent := float64(current) * 100
+	var targetPercent float64
+	if fine {
+		targetPercent = currentPercent + float64(dir)*fineVolumeStepPercent
+	} else if dir == volumeUp {
+		targetPercent = math.Floor(currentPercent+0.0001) + 1
+	} else {
+		targetPercent = math.Ceil(currentPercent-0.0001) - 1
+	}
+	return clampVolume(float32(targetPercent / 100))
+}
+
+func requiredMuteAction(current, target float32, currentlyMuted bool, dir direction) muteAction {
+	if dir == volumeDown && target < 0.0005 && !currentlyMuted {
+		return enableMute
+	}
+	if dir == volumeUp && current < 0.0005 && target > 0.0005 && currentlyMuted {
+		return disableMute
+	}
+	return leaveMuteUnchanged
 }
 
 func abs32(value float32) float32 {
